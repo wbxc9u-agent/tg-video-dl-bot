@@ -11,7 +11,7 @@ ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.environ.get("ALLOWED_IDS", "")
 API = "https://api.telegram.org/bot" + TOKEN
 WORK = os.environ.get("WORKDIR", "/tmp/tgvd")
 MAX_UPLOAD = 50 * 1024 * 1024          # Telegram Bot API bot upload cap
-MAX_DOWNLOAD = 900 * 1024 * 1024       # refuse anything bigger (disk safety on free hosts)
+MAX_DOWNLOAD = 450 * 1024 * 1024       # refuse anything bigger (disk safety on free hosts)
 PART_BYTES = 44 * 1024 * 1024          # split size for files over the upload cap
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "0") or 0)
@@ -298,6 +298,9 @@ def handle_choice(chat_id, data, cb_id, msg_id):
     except Exception:
         send(chat_id, "الجلسة دي انتهت، ابعت اللينك تاني.")
         return
+    if opt.get("size") and opt["size"] > MAX_DOWNLOAD:
+        edit(chat_id, msg_id, "الجودة دي %s، أكبر من اللي السيرفر المجاني يقدر ينزّله. اختار جودة أقل." % fmt_size(opt["size"]))
+        return
     edit(chat_id, msg_id, "بنزّل %s… استنى شوية." % opt["label"])
     try:
         path = download(job, opt)
@@ -399,6 +402,17 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/diag"):
             if self.headers.get("X-Diag-Token") != WEBHOOK_SECRET:
                 self._head(403); return
+            q = urllib.parse.urlparse(self.path).query
+            params = urllib.parse.parse_qs(q)
+            if "url" in params:
+                u = params["url"][0]
+                try:
+                    t0 = time.time(); info = extract(u); dt = time.time() - t0
+                    nf = len(info.get("formats") or [])
+                    body = ("extract %.2fs, %d formats, title=%s" % (dt, nf, (info.get("title") or "")[:40])).encode()
+                except Exception as e:
+                    body = ("extract failed after %.1fs: %s" % (time.time() - t0, str(e)[:200])).encode()
+                self._head(200, length=len(body)); self.wfile.write(body); return
             try:
                 t0 = time.time(); n = 0
                 req = urllib.request.Request("https://speed.cloudflare.com/__down?bytes=26214400",
