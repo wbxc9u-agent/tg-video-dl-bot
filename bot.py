@@ -165,6 +165,57 @@ def build_options(info):
                  "size": best_audio.get("filesize") or best_audio.get("filesize_approx") or 0, "audio": True}]
     return head + opts + tail
 
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
+MEDIA_RE = re.compile(r'https?://[^\s"\'<>\\]+?\.(?:mp4|m4v|mov|webm|m3u8|mpd)(?:\?[^\s"\'<>\\]*)?', re.I)
+META_RE = re.compile(r'<meta[^>]+(?:property|name)=["\'](?:og:video|og:video:url|og:video:secure_url|'
+                     r'twitter:player:stream)["\'][^>]*content=["\']([^"\']+)', re.I)
+SRC_RE = re.compile(r'<(?:video|source|iframe)[^>]+src=["\']([^"\']+)', re.I)
+
+def http_get(url, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(6 * 1024 * 1024).decode("utf-8", "replace")
+
+def sniff_media(url, depth=0):
+    """Find direct media or embedded players on a page yt-dlp does not know."""
+    out = []
+    try:
+        html = http_get(url)
+    except Exception as e:
+        LOG("sniff fetch failed", str(e)[:120])
+        return out
+    raw = []
+    raw += META_RE.findall(html)
+    raw += SRC_RE.findall(html)
+    raw += MEDIA_RE.findall(html)
+    clean = []
+    skip = ("googletagmanager", "google-analytics", "doubleclick", "facebook.com/tr",
+            "googleadservices", "gstatic.com", "fonts.", "hotjar", "segment.io")
+    for u in raw:
+        u = u.replace("\\/", "/").strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        elif not u.startswith("http"):
+            try:
+                u = urllib.parse.urljoin(url, u)
+            except Exception:
+                continue
+        if not u.startswith("http") or u in clean:
+            continue
+        if any(k in u for k in skip):
+            continue
+        clean.append(u)
+    if depth < 1:
+        for u in list(clean):
+            if re.search(r"\.(mp4|m4v|mov|webm|m3u8|mpd)(\?|$)", u, re.I):
+                continue
+            if re.search(r"(embed|player|iframe|watch|video)", u, re.I):
+                for v in sniff_media(u, depth + 1):
+                    if v not in clean:
+                        clean.append(v)
+    return clean
+
 def extract(url):
     p = subprocess.run(base_args() + ["-J", url], capture_output=True, text=True, timeout=180)
     if p.returncode != 0 or not p.stdout.strip():
@@ -174,7 +225,7 @@ def extract(url):
 def human_err(msg):
     m = (msg or "").lower()
     if "unsupported url" in m:
-        return "الموقع ده مش مدعوم."
+        return "مقدرتش أوصل للفيديو من اللينك ده، هجرّب طريقة تانية."
     if any(k in m for k in ("sign in", "logged-in", "login", "private", "cookies", "account")):
         return "الموقع طالب تسجيل دخول أو الفيديو خاص، ومش بشتغل بحسابك."
     if any(k in m for k in ("not available", "unavailable", "removed", "deleted")):
@@ -198,6 +249,8 @@ def download(job, opt):
         cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
     else:
         cmd += ["--merge-output-format", "mp4"]
+    if job.get("referer"):
+        cmd += ["--add-header", "Referer:" + job["referer"]]
     cmd.append(job["url"])
     t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=2400)
@@ -252,11 +305,23 @@ def handle_link(chat_id, url, msg_id):
     if not note.get("ok"):
         return
     status_id = note["result"]["message_id"]
+    src = url
     try:
         info = extract(url)
     except Exception as e:
-        edit(chat_id, status_id, human_err(str(e)))
-        return
+        first_err = str(e)
+        info = None
+        for cand in sniff_media(url)[:10]:
+            try:
+                info = extract(cand)
+                src = cand
+                LOG("sniffed fallback worked:", cand[:120])
+                break
+            except Exception:
+                continue
+        if info is None:
+            edit(chat_id, status_id, human_err(first_err))
+            return
     if info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
         if not entries:
@@ -268,7 +333,8 @@ def handle_link(chat_id, url, msg_id):
         return
     opts = build_options(info)
     with LOCK:
-        JOBS[job["token"]] = {"url": url, "opts": opts, "title": info.get("title") or ""}
+        JOBS[job["token"]] = {"url": src, "opts": opts, "title": info.get("title") or "",
+                              "referer": url if src != url else ""}
         if len(JOBS) > 300:
             for k in list(JOBS)[:100]:
                 JOBS.pop(k, None)
