@@ -403,6 +403,129 @@ def handle_choice(chat_id, data, cb_id, msg_id):
         if not make_share.__self__ if False else True:
             pass
 
+
+PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>تنزيل فيديو</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;margin:0;padding:18px;background:#0f1115;color:#eef1f5}
+h1{font-size:20px;margin:0 0 14px}
+input{width:100%;box-sizing:border-box;font-size:17px;padding:14px;border-radius:12px;border:1px solid #2b3140;background:#171a21;color:#eef1f5}
+button{width:100%;font-size:17px;padding:14px;margin-top:10px;border-radius:12px;border:0;background:#2f7cf6;color:#fff;font-weight:600}
+button.q{background:#1d2330;border:1px solid #2b3140;color:#eef1f5;text-align:right}
+a.dl{display:block;text-align:center;background:#1f9d55;color:#fff;padding:16px;border-radius:12px;text-decoration:none;font-weight:700;margin-top:12px}
+#out{margin-top:16px}
+p{line-height:1.6}
+small{color:#98a2b3}
+</style></head><body>
+<h1>نزّل أي فيديو</h1>
+<form id="f"><input id="u" inputmode="url" autocomplete="off" placeholder="الصق لينك الفيديو هنا" required>
+<button id="go">هات الجودات</button></form>
+<div id="out"><small>اختار الجودة بعد ما اللينك يتحمّل، والملف ينزل على الموبايل مباشرة.</small></div>
+<script>
+const out=document.getElementById('out');
+document.getElementById('f').onsubmit=async function(e){
+ e.preventDefault(); out.innerHTML='<p>بجيب الجودات…</p>';
+ try{
+  const r=await fetch('/api/info',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:document.getElementById('u').value})});
+  const j=await r.json();
+  if(!j.ok){out.innerHTML='<p>'+(j.msg||'مقدرتش أجيب الفيديو')+'</p>';return;}
+  let h='<p><b>'+(j.title||'الفيديو')+'</b></p>';
+  j.options.forEach(function(o,i){h+='<button class="q" data-i="'+i+'">'+o.label+(o.size?' · '+o.size:'')+'</button>';});
+  out.innerHTML=h;
+  out.querySelectorAll('.q').forEach(function(b){b.onclick=function(){pick(j.token,b.dataset.i);};});
+ }catch(err){out.innerHTML='<p>حصل خطأ في الاتصال، جرّب تاني.</p>';}
+};
+async function pick(t,i){
+ out.innerHTML='<p>بنزّل… سيب الصفحة مفتوحة.</p>';
+ await fetch('/api/prep',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,i:Number(i)})});
+ const timer=setInterval(async function(){
+  try{
+   const r=await fetch('/api/status?t='+t); const j=await r.json();
+   if(j.state==='ready'){clearInterval(timer);out.innerHTML='<p>جاهز ✅</p><a class="dl" href="'+j.url+'">اضغط هنا لو التنزيل ما بدأش</a>';window.location=j.url;}
+   else if(j.state==='error'){clearInterval(timer);out.innerHTML='<p>'+(j.msg||'مقدرتش أنزّل الجودة دي')+'</p>';}
+  }catch(e){}
+ },2500);
+}
+</script></body></html>"""
+
+WEBJOBS = {}
+MAX_WEB = 700 * 1024 * 1024
+
+
+def web_info(payload):
+    url = find_url(payload.get("url") or "") or (payload.get("url") or "").strip()
+    if not url.startswith("http"):
+        return {"ok": False, "msg": "اللينك مش صحيح."}
+    src = url
+    try:
+        info = extract(url)
+    except Exception as e:
+        info = None
+        for cand in sniff_media(url)[:10]:
+            try:
+                info = extract(cand); src = cand; break
+            except Exception:
+                continue
+        if info is None:
+            return {"ok": False, "msg": human_err(str(e))}
+    if info.get("_type") == "playlist":
+        entries = [x for x in (info.get("entries") or []) if x]
+        if not entries:
+            return {"ok": False, "msg": "اللينك قائمة تشغيل فاضية."}
+        info = entries[0]
+    opts = build_options(info)
+    tok = uuid.uuid4().hex[:10]
+    with LOCK:
+        WEBJOBS[tok] = {"url": src, "opts": opts, "state": "new", "msg": "", "path": None,
+                        "referer": url if src != url else "", "title": info.get("title") or ""}
+        if len(WEBJOBS) > 200:
+            for k in list(WEBJOBS)[:80]:
+                WEBJOBS.pop(k, None)
+    return {"ok": True, "token": tok, "title": (info.get("title") or "")[:120],
+            "options": [{"label": o["label"], "size": fmt_size(o["size"]) if o["size"] else ""} for o in opts]}
+
+
+def web_prep(payload):
+    tok = payload.get("token") or ""
+    try:
+        i = int(payload.get("i"))
+    except Exception:
+        return {"ok": False, "msg": "اختيار غير صحيح."}
+    job = WEBJOBS.get(tok)
+    if not job or i < 0 or i >= len(job["opts"]):
+        return {"ok": False, "msg": "الجلسة انتهت، ابعت اللينك تاني."}
+    if job["state"] in ("downloading", "ready"):
+        return {"ok": True}
+    opt = job["opts"][i]
+    if opt.get("size") and opt["size"] > MAX_WEB:
+        job["state"] = "error"
+        job["msg"] = "الجودة دي %s، أكبر من اللي السيرفر المجاني يقدر ينزّلها." % fmt_size(opt["size"])
+        return {"ok": False, "msg": job["msg"]}
+
+    def work():
+        job["state"] = "downloading"
+        try:
+            path = download({"token": "w" + tok, "url": job["url"], "referer": job["referer"]}, opt)
+            job["path"] = path
+            job["state"] = "ready"
+            job["url_dl"] = make_share(path, hours=2)
+        except Exception as e:
+            job["state"] = "error"
+            job["msg"] = human_err(str(e))
+    threading.Thread(target=work, daemon=True).start()
+    return {"ok": True}
+
+
+def web_status(tok):
+    job = WEBJOBS.get(tok)
+    if not job:
+        return {"state": "error", "msg": "الجلسة انتهت، ابعت اللينك تاني."}
+    if job["state"] == "ready":
+        return {"state": "ready", "url": job.get("url_dl") or "", "title": job.get("title", "")}
+    return {"state": job["state"], "msg": job.get("msg", "")}
+
 # ---------------------------------------------------------------- updates
 def allowed(uid):
     return (not ALLOWED) or (uid in ALLOWED)
@@ -494,6 +617,13 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 body = ("diag failed: %s" % e).encode()
             self._head(200, length=len(body)); self.wfile.write(body); return
+        if self.path == "/" or self.path.startswith("/?"):
+            body = PAGE.encode()
+            self._head(200, "text/html; charset=utf-8", len(body)); self.wfile.write(body); return
+        if self.path.startswith("/api/status"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            body = json.dumps(web_status((qs.get("t") or [""])[0])).encode()
+            self._head(200, "application/json", len(body)); self.wfile.write(body); return
         if self.path.startswith("/f/"):
             parts = self.path.split("/")
             tok = parts[2] if len(parts) > 2 else ""
@@ -511,6 +641,24 @@ class H(BaseHTTPRequestHandler):
             return
         self._head(200, length=5); self.wfile.write(b"alive")
     def do_POST(self):
+        if self.path.startswith("/api/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                payload = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                payload = {}
+            try:
+                if self.path.startswith("/api/info"):
+                    res = web_info(payload)
+                elif self.path.startswith("/api/prep"):
+                    res = web_prep(payload)
+                else:
+                    res = {"ok": False, "msg": "unknown"}
+            except Exception as e:
+                LOG("web error", traceback.format_exc()[-500:])
+                res = {"ok": False, "msg": "حصل خطأ، جرّب تاني."}
+            body = json.dumps(res).encode()
+            self._head(200, "application/json", len(body)); self.wfile.write(body); return
         if self.headers.get("X-Telegram-Bot-Api-Secret-Token") not in (None, WEBHOOK_SECRET):
             self._head(403); return
         n = int(self.headers.get("Content-Length") or 0)
