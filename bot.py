@@ -396,6 +396,24 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(length))
         self.end_headers()
     def do_GET(self):
+        if self.path.startswith("/diag"):
+            if self.headers.get("X-Diag-Token") != WEBHOOK_SECRET:
+                self._head(403); return
+            try:
+                t0 = time.time(); n = 0
+                req = urllib.request.Request("https://speed.cloudflare.com/__down?bytes=26214400",
+                                             headers={"User-Agent": "tgvd-diag"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    while True:
+                        b = r.read(1 << 16)
+                        if not b:
+                            break
+                        n += len(b)
+                dt = max(time.time() - t0, 0.001)
+                body = ("%.1f MB in %.1fs = %.2f MB/s" % (n / 1048576.0, dt, n / dt / 1048576.0)).encode()
+            except Exception as e:
+                body = ("diag failed: %s" % e).encode()
+            self._head(200, length=len(body)); self.wfile.write(body); return
         if self.path.startswith("/f/"):
             parts = self.path.split("/")
             tok = parts[2] if len(parts) > 2 else ""
