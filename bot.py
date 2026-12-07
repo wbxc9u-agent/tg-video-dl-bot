@@ -264,6 +264,68 @@ def download(job, opt):
     LOG("downloaded %s in %.1fs = %.2f MB/s (%s)" % (fmt_size(size), dt, size / dt / 1048576.0, opt["label"]))
     return files[0]
 
+PL_HINT = re.compile(r"(list=|/playlist|/sets/|/album/)", re.I)
+
+
+def playlist_entries(url):
+    if not PL_HINT.search(url):
+        return []
+    cmd = [a for a in base_args() if a != "--no-playlist"] + ["-J", "--flat-playlist", url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if p.returncode != 0 or not p.stdout.strip():
+            return []
+        pj = json.loads(p.stdout)
+        out = []
+        for e in (pj.get("entries") or []):
+            if not e:
+                continue
+            u = e.get("url") or e.get("webpage_url")
+            if u:
+                out.append(u)
+        return out[:10]
+    except Exception:
+        return []
+
+
+def download_playlist(job):
+    d = os.path.join(WORK, job["token"] + "_pl")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, "%(playlist_index)02d - %(title).60B.%(ext)s")
+    cmd = [a for a in base_args() if a != "--no-playlist"] + [
+        "-o", out, "--no-part", "--merge-output-format", "mp4", "--playlist-items", "1-10",
+        "-f", "bv*[height<=1080]+ba/b[height<=1080]/b", job["url"]]
+    if job.get("referer"):
+        cmd += ["--add-header", "Referer:" + job["referer"]]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=3000)
+    files = [os.path.join(d, f) for f in os.listdir(d) if not f.endswith((".part", ".ytdl"))]
+    files = [f for f in files if os.path.getsize(f) > 0]
+    files.sort()
+    return files
+
+
+def fetch_subs(job):
+    """Grab Arabic/English subtitles for the same video, if the site has any."""
+    d = os.path.join(WORK, job["token"] + "_subs")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, "%(title).60B.%(ext)s")
+    for auto in (False, True):
+        cmd = [a for a in base_args() if a != "--no-playlist"] + [
+            "--skip-download", "--sub-langs", "ar,en", "--sub-format", "srt",
+            "--convert-subs", "srt", "-o", out, job["url"]]
+        cmd.append("--write-auto-subs" if auto else "--write-subs")
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        except Exception:
+            continue
+        found = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".srt")]
+        if found:
+            return found
+    return []
+
+
 def split_parts(path, limit=PART_BYTES):
     d = os.path.join(os.path.dirname(path), "parts")
     os.makedirs(d, exist_ok=True)
@@ -332,8 +394,13 @@ def handle_link(chat_id, url, msg_id):
         edit(chat_id, status_id, "ده بث مباشر، مش هقدر أنزله.")
         return
     opts = build_options(info)
+    pl = playlist_entries(url)
+    if len(pl) > 1:
+        opts.append({"label": "كل القائمة (أول %d)" % len(pl), "sel": "bv*+ba/b",
+                     "size": 0, "audio": False, "playlist": True})
     with LOCK:
-        JOBS[job["token"]] = {"url": src, "opts": opts, "title": info.get("title") or "",
+        JOBS[job["token"]] = {"url": url if len(pl) > 1 else src, "opts": opts,
+                              "title": info.get("title") or "",
                               "referer": url if src != url else ""}
         if len(JOBS) > 300:
             for k in list(JOBS)[:100]:
@@ -351,6 +418,13 @@ def handle_link(chat_id, url, msg_id):
     if dur:
         head += "⏱ %d:%02d\n" % (dur // 60, dur % 60)
     head += "\nاختار الجودة:"
+    thumb = info.get("thumbnail")
+    if thumb:
+        r = api("sendPhoto", {"chat_id": chat_id, "photo": thumb, "caption": head[:1000],
+                              "reply_markup": {"inline_keyboard": kb}})
+        if r.get("ok"):
+            edit(chat_id, status_id, "اختار الجودة 👇")
+            return
     edit(chat_id, status_id, head)
     api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": status_id,
                                    "reply_markup": {"inline_keyboard": kb}})
@@ -363,6 +437,22 @@ def handle_choice(chat_id, data, cb_id, msg_id):
         opt = job["opts"][int(idx)]
     except Exception:
         send(chat_id, "الجلسة دي انتهت، ابعت اللينك تاني.")
+        return
+    if opt.get("playlist"):
+        edit(chat_id, msg_id, "بنزّل أول %d في القائمة…" % 10)
+        files = download_playlist(job)
+        if not files:
+            edit(chat_id, msg_id, "مقدرتش أنزّل القائمة دي.")
+            return
+        sent = 0
+        for f in files:
+            if os.path.getsize(f) > MAX_UPLOAD:
+                continue
+            r = send_file(chat_id, f, os.path.basename(f)[:100])
+            if r.get("ok"):
+                sent += 1
+            time.sleep(1)
+        edit(chat_id, msg_id, "تم ✅ %d/%d فيديو من القائمة" % (sent, len(files)))
         return
     if opt.get("size") and opt["size"] > MAX_DOWNLOAD:
         edit(chat_id, msg_id, "الجودة دي %s، أكبر من اللي السيرفر المجاني يقدر ينزّله. اختار جودة أقل." % fmt_size(opt["size"]))
@@ -379,6 +469,10 @@ def handle_choice(chat_id, data, cb_id, msg_id):
         if size <= MAX_UPLOAD:
             r = send_file(chat_id, path, cap, as_audio=opt.get("audio"))
             edit(chat_id, msg_id, ("تم ✅ " if r.get("ok") else "تليجرام رفض الملف: " + str(r.get("description"))[:120]) + cap)
+            if r.get("ok") and not opt.get("audio"):
+                for sub in fetch_subs({"token": job["token"], "url": job["url"]})[:2]:
+                    api("sendDocument", {"chat_id": chat_id, "caption": "الترجمة · " + os.path.basename(sub)[-40:]},
+                        files={"document": (os.path.basename(sub), open(sub, "rb").read(), "application/x-subrip")}, timeout=300)
             return
         link = make_share(path)
         if link:
@@ -400,8 +494,7 @@ def handle_choice(chat_id, data, cb_id, msg_id):
             time.sleep(1)
         edit(chat_id, msg_id, "تم ✅ %s · %d/%d جزء" % (cap, ok, len(parts)))
     finally:
-        if not make_share.__self__ if False else True:
-            pass
+        pass
 
 
 PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -617,13 +710,6 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 body = ("diag failed: %s" % e).encode()
             self._head(200, length=len(body)); self.wfile.write(body); return
-        if self.path == "/" or self.path.startswith("/?"):
-            body = PAGE.encode()
-            self._head(200, "text/html; charset=utf-8", len(body)); self.wfile.write(body); return
-        if self.path.startswith("/api/status"):
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            body = json.dumps(web_status((qs.get("t") or [""])[0])).encode()
-            self._head(200, "application/json", len(body)); self.wfile.write(body); return
         if self.path.startswith("/f/"):
             parts = self.path.split("/")
             tok = parts[2] if len(parts) > 2 else ""
@@ -641,24 +727,6 @@ class H(BaseHTTPRequestHandler):
             return
         self._head(200, length=5); self.wfile.write(b"alive")
     def do_POST(self):
-        if self.path.startswith("/api/"):
-            n = int(self.headers.get("Content-Length") or 0)
-            try:
-                payload = json.loads(self.rfile.read(n).decode() or "{}")
-            except Exception:
-                payload = {}
-            try:
-                if self.path.startswith("/api/info"):
-                    res = web_info(payload)
-                elif self.path.startswith("/api/prep"):
-                    res = web_prep(payload)
-                else:
-                    res = {"ok": False, "msg": "unknown"}
-            except Exception as e:
-                LOG("web error", traceback.format_exc()[-500:])
-                res = {"ok": False, "msg": "حصل خطأ، جرّب تاني."}
-            body = json.dumps(res).encode()
-            self._head(200, "application/json", len(body)); self.wfile.write(body); return
         if self.headers.get("X-Telegram-Bot-Api-Secret-Token") not in (None, WEBHOOK_SECRET):
             self._head(403); return
         n = int(self.headers.get("Content-Length") or 0)
