@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Telegram video downloader bot: send a link, get every quality, pick one, get the file."""
+import json, os, re, shutil, subprocess, sys, threading, time, traceback, uuid
+import urllib.request, urllib.parse, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "tgvdsecret").strip()
+ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.environ.get("ALLOWED_IDS", "")) if x.strip().isdigit()}
+API = "https://api.telegram.org/bot" + TOKEN
+WORK = os.environ.get("WORKDIR", "/tmp/tgvd")
+MAX_UPLOAD = 50 * 1024 * 1024          # Telegram Bot API bot upload cap
+MAX_DOWNLOAD = 900 * 1024 * 1024       # refuse anything bigger (disk safety on free hosts)
+PART_BYTES = 44 * 1024 * 1024          # split size for files over the upload cap
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PORT = int(os.environ.get("PORT", "0") or 0)
+LOG = lambda *a: print(*a, flush=True)
+
+os.makedirs(WORK, exist_ok=True)
+JOBS = {}            # token -> job
+SHARES = {}          # share token -> (path, expires_at)
+SEEN = set()
+LOCK = threading.Lock()
+
+# ---------------------------------------------------------------- telegram io
+def api(method, params=None, files=None, timeout=60):
+    params = params or {}
+    if files:
+        boundary = "----tgvd" + uuid.uuid4().hex
+        body = b""
+        for k, v in params.items():
+            body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode()
+        for k, (fname, data, ctype) in files.items():
+            body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+                     % (boundary, k, fname, ctype)).encode() + data + b"\r\n"
+        body += ("--%s--\r\n" % boundary).encode()
+        req = urllib.request.Request(API + "/" + method, data=body,
+                                     headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    else:
+        req = urllib.request.Request(API + "/" + method, data=json.dumps(params).encode(),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        err = e.read().decode(errors="replace")
+        LOG("API", method, "HTTP", e.code, err[:400])
+        try:
+            return json.loads(err)
+        except Exception:
+            return {"ok": False, "description": err[:300]}
+    except Exception as e:
+        LOG("API", method, "ERR", e)
+        return {"ok": False, "description": str(e)}
+
+def send(chat_id, text, kb=None, reply_to=None):
+    p = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = {"inline_keyboard": kb}
+    if reply_to:
+        p["reply_to_message_id"] = reply_to
+    return api("sendMessage", p)
+
+def edit(chat_id, msg_id, text):
+    api("editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": text[:4000],
+                            "disable_web_page_preview": True})
+
+# ---------------------------------------------------------------- yt-dlp
+YTDLP = [sys.executable, "-m", "yt_dlp"]
+IMPERSONATE = None
+try:
+    import curl_cffi  # noqa: F401
+    IMPERSONATE = "chrome"
+except Exception:
+    IMPERSONATE = None
+FFMPEG = None
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    FFMPEG = shutil.which("ffmpeg")
+
+COOKIES = os.environ.get("COOKIES_FILE", "").strip()
+
+def base_args():
+    a = YTDLP + ["--no-playlist", "--no-warnings", "--ignore-config",
+                 "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "5",
+                 "--add-header", "Accept-Language:en-US,en;q=0.9",
+                 "--geo-bypass", "--no-check-certificates"]
+    if FFMPEG:
+        a += ["--ffmpeg-location", FFMPEG]
+    if IMPERSONATE:
+        a += ["--impersonate", IMPERSONATE]
+    if COOKIES and os.path.exists(COOKIES):
+        a += ["--cookies", COOKIES]
+    return a
+
+def fmt_size(n):
+    if not n:
+        return "?"
+    n = float(n)
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return "%.0f%s" % (n, u)
+        n /= 1024.0
+    return "%.1fTB" % n
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+def find_url(text):
+    m = URL_RE.search(text or "")
+    return m.group(0).rstrip(").,;") if m else None
+
+def codec_rank(f):
+    c = (f.get("vcodec") or "")
+    return 0 if c.startswith(("avc1", "h264")) else 1
+
+def build_options(info):
+    fmts = info.get("formats") or []
+    audios = [f for f in fmts if (f.get("vcodec") in (None, "none")) and (f.get("acodec") not in (None, "none"))]
+    best_audio = None
+    for f in audios:
+        if best_audio is None or (f.get("abr") or 0) > (best_audio.get("abr") or 0):
+            best_audio = f
+    vids, prog = {}, {}
+    for f in fmts:
+        if f.get("vcodec") in (None, "none") or f.get("ext") in ("mhtml", "none"):
+            continue
+        h = f.get("height") or 0
+        if h <= 0:
+            continue
+        bucket = prog if f.get("acodec") not in (None, "none") else vids
+        cur = bucket.get(h)
+        if cur is None or (codec_rank(f), -(f.get("tbr") or 0)) < (codec_rank(cur), -(cur.get("tbr") or 0)):
+            bucket[h] = f
+    opts, seen = [], set()
+    for h in sorted(set(list(vids) + list(prog)), reverse=True):
+        if h in seen:
+            continue
+        if h in vids and best_audio:
+            v = vids[h]
+            size = (v.get("filesize") or v.get("filesize_approx") or 0) + \
+                   (best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)
+            opts.append({"label": "%dp" % h, "sel": "%s+%s" % (v["format_id"], best_audio["format_id"]),
+                         "size": size, "audio": False})
+            seen.add(h)
+        elif h in prog:
+            f = prog[h]
+            opts.append({"label": "%dp" % h, "sel": f["format_id"],
+                         "size": f.get("filesize") or f.get("filesize_approx") or 0, "audio": False})
+            seen.add(h)
+    opts = opts[:9]
+    head = [{"label": "أفضل جودة", "sel": "bv*+ba/b", "size": info.get("filesize_approx") or 0, "audio": False}]
+    tail = []
+    if audios:
+        tail = [{"label": "صوت MP3", "sel": "ba/b",
+                 "size": best_audio.get("filesize") or best_audio.get("filesize_approx") or 0, "audio": True}]
+    return head + opts + tail
+
+def extract(url):
+    p = subprocess.run(base_args() + ["-J", url], capture_output=True, text=True, timeout=180)
+    if p.returncode != 0 or not p.stdout.strip():
+        raise RuntimeError((p.stderr or "extract failed").strip().splitlines()[-1][:300])
+    return json.loads(p.stdout)
+
+def human_err(msg):
+    m = (msg or "").lower()
+    if "unsupported url" in m:
+        return "الموقع ده مش مدعوم."
+    if any(k in m for k in ("sign in", "logged-in", "login", "private", "cookies", "account")):
+        return "الموقع طالب تسجيل دخول أو الفيديو خاص، ومش بشتغل بحسابك."
+    if any(k in m for k in ("not available", "unavailable", "removed", "deleted")):
+        return "الفيديو مش متاح (متمسوح أو مقيّد)."
+    if "geo" in m or "country" in m:
+        return "الفيديو محجوب جغرافياً عن سيرفر البوت."
+    if "403" in m or "forbidden" in m:
+        return "الموقع رفض الطلب من سيرفر البوت (حماية من البوتات)."
+    if "timed out" in m or "timeout" in m:
+        return "الموقع خد وقت طويل ومردش."
+    return "مقدرتش أقرا الفيديو: " + (msg or "")[:160]
+
+# ---------------------------------------------------------------- download
+def download(job, opt):
+    d = os.path.join(WORK, job["token"])
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(d, "%(title).80B.%(ext)s")
+    cmd = base_args() + ["-o", out, "--no-part", "-f", opt["sel"]]
+    if opt.get("audio"):
+        cmd += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    else:
+        cmd += ["--merge-output-format", "mp4"]
+    cmd.append(job["url"])
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=2400)
+    files = [os.path.join(d, f) for f in os.listdir(d) if not f.endswith((".part", ".ytdl"))]
+    files = [f for f in files if os.path.getsize(f) > 0]
+    if not files:
+        raise RuntimeError((p.stderr or "download failed").strip().splitlines()[-1][:300])
+    files.sort(key=os.path.getsize, reverse=True)
+    return files[0]
+
+def split_parts(path, limit=PART_BYTES):
+    d = os.path.join(os.path.dirname(path), "parts")
+    os.makedirs(d, exist_ok=True)
+    if not FFMPEG:
+        return []
+    pat = os.path.join(d, "part_%03d" + os.path.splitext(path)[1])
+    cmd = [FFMPEG, "-y", "-i", path, "-c", "copy", "-f", "segment", "-segment_size", str(limit),
+           "-reset_timestamps", "1", pat]
+    subprocess.run(cmd, capture_output=True, timeout=1800)
+    parts = sorted(os.path.join(d, f) for f in os.listdir(d) if f.startswith("part_"))
+    return [p for p in parts if os.path.getsize(p) > 0]
+
+def make_share(path, hours=2):
+    """Serve the file from this bot's own host under an unguessable link."""
+    if not PUBLIC_BASE:
+        return None
+    tok = uuid.uuid4().hex
+    with LOCK:
+        SHARES[tok] = (path, time.time() + hours * 3600)
+    return "%s/f/%s/%s" % (PUBLIC_BASE, tok, urllib.parse.quote(os.path.basename(path)))
+
+def send_file(chat_id, path, caption, as_audio=False):
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    name = os.path.basename(path)
+    mime = "audio/mpeg" if as_audio else "video/mp4"
+    field = "audio" if as_audio else "video"
+    method = "sendAudio" if as_audio else "sendVideo"
+    r = api(method, {"chat_id": chat_id, "caption": caption}, files={field: (name, blob, mime)}, timeout=900)
+    if not r.get("ok"):
+        r = api("sendDocument", {"chat_id": chat_id, "caption": caption},
+                files={"document": (name, blob, mime)}, timeout=900)
+    return r
+
+def handle_link(chat_id, url, msg_id):
+    job = {"token": uuid.uuid4().hex[:8], "url": url, "chat_id": chat_id}
+    note = send(chat_id, "بشوف الجودات المتاحة…", reply_to=msg_id)
+    if not note.get("ok"):
+        return
+    status_id = note["result"]["message_id"]
+    try:
+        info = extract(url)
+    except Exception as e:
+        edit(chat_id, status_id, human_err(str(e)))
+        return
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            edit(chat_id, status_id, "اللينك ده قائمة تشغيل فاضية.")
+            return
+        info = entries[0]
+    if info.get("is_live"):
+        edit(chat_id, status_id, "ده بث مباشر، مش هقدر أنزله.")
+        return
+    opts = build_options(info)
+    with LOCK:
+        JOBS[job["token"]] = {"url": url, "opts": opts, "title": info.get("title") or ""}
+        if len(JOBS) > 300:
+            for k in list(JOBS)[:100]:
+                JOBS.pop(k, None)
+    kb, row = [], []
+    for i, o in enumerate(opts):
+        lab = o["label"] + ("" if o["audio"] else " · " + fmt_size(o["size"]))
+        row.append({"text": lab, "callback_data": "d|%s|%d" % (job["token"], i)})
+        if len(row) == 2:
+            kb.append(row); row = []
+    if row:
+        kb.append(row)
+    dur = info.get("duration") or 0
+    head = "🎬 %s\n" % (info.get("title") or "الفيديو")[:120]
+    if dur:
+        head += "⏱ %d:%02d\n" % (dur // 60, dur % 60)
+    head += "\nاختار الجودة:"
+    edit(chat_id, status_id, head)
+    api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": status_id,
+                                   "reply_markup": {"inline_keyboard": kb}})
+
+def handle_choice(chat_id, data, cb_id, msg_id):
+    api("answerCallbackQuery", {"callback_query_id": cb_id})
+    try:
+        _, token, idx = data.split("|")
+        job = JOBS[token]
+        opt = job["opts"][int(idx)]
+    except Exception:
+        send(chat_id, "الجلسة دي انتهت، ابعت اللينك تاني.")
+        return
+    edit(chat_id, msg_id, "بنزّل %s… استنى شوية." % opt["label"])
+    try:
+        path = download(job, opt)
+    except Exception as e:
+        edit(chat_id, msg_id, human_err(str(e)))
+        return
+    size = os.path.getsize(path)
+    cap = "%s · %s · %s" % ((job.get("title") or os.path.basename(path))[:80], opt["label"], fmt_size(size))
+    try:
+        if size <= MAX_UPLOAD:
+            r = send_file(chat_id, path, cap, as_audio=opt.get("audio"))
+            edit(chat_id, msg_id, ("تم ✅ " if r.get("ok") else "تليجرام رفض الملف: " + str(r.get("description"))[:120]) + cap)
+            return
+        link = make_share(path)
+        if link:
+            send(chat_id, "الملف %s، وتليجرام بيمنع البوت يبعت أكتر من ٥٠ ميجا في المرة.\n"
+                          "لينك تحميل مباشر من البوت (شغال ساعتين):\n%s" % (fmt_size(size), link))
+            edit(chat_id, msg_id, "جاهز ✅ " + cap)
+            return
+        parts = split_parts(path)
+        if not parts:
+            edit(chat_id, msg_id, "الملف %s أكبر من ٥٠ ميجا ومقدرتش أقسّمه. جرّب جودة أقل." % fmt_size(size))
+            return
+        edit(chat_id, msg_id, "الملف %s أكبر من حد تليجرام (٥٠ ميجا)، فبعته على %d أجزاء:" % (fmt_size(size), len(parts)))
+        ok = 0
+        for i, p in enumerate(parts, 1):
+            r = api("sendDocument", {"chat_id": chat_id, "caption": "جزء %d/%d · %s" % (i, len(parts), cap)},
+                    files={"document": (os.path.basename(p), open(p, "rb").read(), "video/mp4")}, timeout=900)
+            if r.get("ok"):
+                ok += 1
+            time.sleep(1)
+        edit(chat_id, msg_id, "تم ✅ %s · %d/%d جزء" % (cap, ok, len(parts)))
+    finally:
+        if not make_share.__self__ if False else True:
+            pass
+
+# ---------------------------------------------------------------- updates
+def allowed(uid):
+    return (not ALLOWED) or (uid in ALLOWED)
+
+def on_update(u):
+    try:
+        if "message" in u:
+            m = u["message"]
+            uid = (m.get("from") or {}).get("id")
+            chat_id = m.get("chat", {}).get("id")
+            text = m.get("text") or m.get("caption") or ""
+            if not allowed(uid):
+                send(chat_id, "البوت ده خاص بصاحبه بس.")
+                return
+            url = find_url(text)
+            if not url:
+                send(chat_id, "ابعتلي لينك فيديو من أي موقع وأنا أجيبلك كل الجودات.")
+                return
+            handle_link(chat_id, url, m.get("message_id"))
+        elif "callback_query" in u:
+            q = u["callback_query"]
+            if not allowed((q.get("from") or {}).get("id")):
+                api("answerCallbackQuery", {"callback_query_id": q["id"], "text": "مش مسموح"})
+                return
+            handle_choice(q["message"]["chat"]["id"], q.get("data", ""), q["id"], q["message"]["message_id"])
+    except Exception:
+        LOG("update error", traceback.format_exc()[-800:])
+
+def run_update(u):
+    uid = u.get("update_id")
+    with LOCK:
+        if uid in SEEN:
+            return
+        SEEN.add(uid)
+        if len(SEEN) > 5000:
+            SEEN.clear()
+    threading.Thread(target=on_update, args=(u,), daemon=True).start()
+
+def poll_loop():
+    offset = None
+    LOG("polling started")
+    while True:
+        p = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
+        if offset:
+            p["offset"] = offset
+        r = api("getUpdates", p, timeout=70)
+        if not r.get("ok"):
+            time.sleep(3)
+            continue
+        for u in r.get("result", []):
+            offset = u["update_id"] + 1
+            run_update(u)
+
+# ---------------------------------------------------------------- web server
+class H(BaseHTTPRequestHandler):
+    def _head(self, code, ctype="text/plain", length=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.end_headers()
+    def do_GET(self):
+        if self.path.startswith("/f/"):
+            parts = self.path.split("/")
+            tok = parts[2] if len(parts) > 2 else ""
+            with LOCK:
+                item = SHARES.get(tok)
+            if not item or item[1] < time.time():
+                self._head(410); self.wfile.write(b"link expired"); return
+            path = item[0]
+            if not os.path.exists(path):
+                self._head(410); self.wfile.write(b"file gone"); return
+            size = os.path.getsize(path)
+            self._head(200, "application/octet-stream", size)
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile)
+            return
+        self._head(200, length=5); self.wfile.write(b"alive")
+    def do_POST(self):
+        if self.headers.get("X-Telegram-Bot-Api-Secret-Token") not in (None, WEBHOOK_SECRET):
+            self._head(403); return
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        self._head(200, length=2); self.wfile.write(b"ok")
+        try:
+            run_update(json.loads(raw.decode()))
+        except Exception:
+            LOG("bad update", raw[:200])
+    def log_message(self, *a):
+        pass
+
+def janitor():
+    while True:
+        time.sleep(600)
+        now = time.time()
+        with LOCK:
+            for tok, (path, exp) in list(SHARES.items()):
+                if exp < now:
+                    SHARES.pop(tok, None)
+                    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+def main():
+    if not TOKEN:
+        LOG("BOT_TOKEN missing")
+        sys.exit(1)
+    me = api("getMe")
+    LOG("getMe ok=%s username=%s" % (me.get("ok"), (me.get("result") or {}).get("username")))
+    threading.Thread(target=janitor, daemon=True).start()
+    if PORT:
+        if WEBHOOK_URL:
+            r = api("setWebhook", {"url": WEBHOOK_URL.rstrip("/") + "/tg/" + TOKEN.split(":")[0],
+                                   "secret_token": WEBHOOK_SECRET,
+                                   "allowed_updates": ["message", "callback_query"],
+                                   "drop_pending_updates": False})
+            LOG("setWebhook", r.get("ok"), r.get("description", ""))
+        else:
+            threading.Thread(target=poll_loop, daemon=True).start()
+        LOG("http on", PORT)
+        ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    else:
+        api("deleteWebhook", {"drop_pending_updates": False})
+        poll_loop()
+
+if __name__ == "__main__":
+    main()
