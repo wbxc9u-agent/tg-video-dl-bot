@@ -86,7 +86,8 @@ COOKIES = os.environ.get("COOKIES_FILE", "").strip()
 def base_args():
     a = YTDLP + ["--no-playlist", "--no-warnings", "--ignore-config",
                  "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "5",
-                 "--add-header", "Accept-Language:en-US,en;q=0.9",
+                 "--concurrent-fragments", "8", "--http-chunk-size", "10485760",
+                 "--no-mtime", "--add-header", "Accept-Language:en-US,en;q=0.9",
                  "--geo-bypass", "--no-check-certificates"]
     if FFMPEG:
         a += ["--ffmpeg-location", FFMPEG]
@@ -95,6 +96,12 @@ def base_args():
     if COOKIES and os.path.exists(COOKIES):
         a += ["--cookies", COOKIES]
     return a
+
+def est_size(f, duration=0):
+    n = f.get("filesize") or f.get("filesize_approx")
+    if not n and duration and f.get("tbr"):
+        n = f["tbr"] * 1000 / 8 * duration
+    return n or 0
 
 def fmt_size(n):
     if not n:
@@ -140,15 +147,15 @@ def build_options(info):
             continue
         if h in vids and best_audio:
             v = vids[h]
-            size = (v.get("filesize") or v.get("filesize_approx") or 0) + \
-                   (best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)
+            dur = info.get("duration") or 0
+            size = est_size(v, dur) + est_size(best_audio, dur)
             opts.append({"label": "%dp" % h, "sel": "%s+%s" % (v["format_id"], best_audio["format_id"]),
                          "size": size, "audio": False})
             seen.add(h)
         elif h in prog:
             f = prog[h]
             opts.append({"label": "%dp" % h, "sel": f["format_id"],
-                         "size": f.get("filesize") or f.get("filesize_approx") or 0, "audio": False})
+                         "size": est_size(f, info.get("duration") or 0), "audio": False})
             seen.add(h)
     opts = opts[:9]
     head = [{"label": "أفضل جودة", "sel": "bv*+ba/b", "size": info.get("filesize_approx") or 0, "audio": False}]
@@ -192,12 +199,16 @@ def download(job, opt):
     else:
         cmd += ["--merge-output-format", "mp4"]
     cmd.append(job["url"])
+    t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=2400)
     files = [os.path.join(d, f) for f in os.listdir(d) if not f.endswith((".part", ".ytdl"))]
     files = [f for f in files if os.path.getsize(f) > 0]
     if not files:
         raise RuntimeError((p.stderr or "download failed").strip().splitlines()[-1][:300])
     files.sort(key=os.path.getsize, reverse=True)
+    dt = max(time.time() - t0, 0.001)
+    size = os.path.getsize(files[0])
+    LOG("downloaded %s in %.1fs = %.2f MB/s (%s)" % (fmt_size(size), dt, size / dt / 1048576.0, opt["label"]))
     return files[0]
 
 def split_parts(path, limit=PART_BYTES):
